@@ -247,7 +247,11 @@ class TestSessionSettled:
         assert session_settled(datetime(2026, 11, 5, 22, 29, tzinfo=timezone.utc)) is False
         assert session_settled(datetime(2026, 11, 5, 22, 30, tzinfo=timezone.utc)) is True
         assert session_settled(datetime(2026, 11, 5, 23, 59, tzinfo=timezone.utc)) is True
-        assert session_settled(datetime(2026, 11, 6, 0, 0, tzinfo=timezone.utc)) is False
+        # 00:00 UTC is 19:00 ET on 11-05: that session's bar is already final.
+        assert session_settled(datetime(2026, 11, 6, 0, 0, tzinfo=timezone.utc)) is True
+        assert session_settled(datetime(2026, 11, 6, 3, 59, tzinfo=timezone.utc)) is True
+        # 05:00 UTC is midnight ET: new session date, nothing settled yet.
+        assert session_settled(datetime(2026, 11, 6, 5, 0, tzinfo=timezone.utc)) is False
         assert session_settled(datetime(2026, 11, 6, 14, 30, tzinfo=timezone.utc)) is False  # 9:30am ET
 
     def test_today_et_returns_date(self):

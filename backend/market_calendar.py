@@ -68,6 +68,11 @@ def session_settled(now_utc: datetime | None = None) -> bool:
     final) and must not be persisted as a completed close.
     """
     now_utc = now_utc or datetime.now(timezone.utc)
+    # After 00:00 UTC the ET date is still the previous day (it is 19:00-23:59
+    # ET), so that session's bar is long final; the UTC clock-of-day alone
+    # would wrongly call it unsettled.
+    if now_utc.astimezone(_ET).date() < now_utc.date():
+        return True
     return (now_utc.hour, now_utc.minute) >= (SESSION_SETTLED_HOUR_UTC, SESSION_SETTLED_MINUTE_UTC)
 
 # Warn if accessing holidays for years beyond what we've defined
