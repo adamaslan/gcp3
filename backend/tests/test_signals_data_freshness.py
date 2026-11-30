@@ -9,7 +9,7 @@ import sys
 import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
-from datetime import date
+from datetime import date, datetime, timezone
 
 import pandas as pd
 import pytest
@@ -170,7 +170,9 @@ def _run_batch(industries, symbol=None):
     async def fake_returns(force: bool = False) -> dict:
         return {
             "date": "2026-11-05",
-            "updated": "2026-11-05T22:00:00+00:00",
+            # Cache-write age is judged against the wall clock, so keep it current;
+            # the trading date and bar as-of under test stay fixed.
+            "updated": datetime.now(timezone.utc).isoformat(),
             "data_as_of": max(
                 (i["data_as_of"] for i in industries if i.get("data_as_of")),
                 default=None,
