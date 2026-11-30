@@ -30,19 +30,28 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
+
+class LLMUnavailableError(RuntimeError):
+    """Raised when both free-text LLM providers fail."""
+
+
 _OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 # Ordered fallback chain of $0-priced OpenRouter models. Static rather than
 # live-refreshed like the portal's FREE_MODEL_CHAIN (nuwrrrld-portal's
 # scripts/refresh-free-models.mjs) — see "Open question" below.
 _OPENROUTER_MODEL_CHAIN = (
-    "qwen/qwen3-235b-a22b:free",
-    "qwen/qwen3-30b-a3b:free",
-    "meta-llama/llama-3.3-70b-instruct:free",
+    "google/gemma-4-31b-it:free",
+    "nvidia/nemotron-3-super-120b-a12b:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "liquid/lfm-2.5-2.6b:free",
 )
 _MISTRAL_URL = "https://api.mistral.ai/v1/chat/completions"
 _MISTRAL_MODEL = "mistral-small-latest"
 _MAX_ATTEMPTS_PER_MODEL = 2
 _BACKOFF_BASE = 5  # seconds; doubles each retry within a model: 5, 10
+# Whole OpenRouter chain budget. Without it, a chain of slow or rate-limited
+# models could run for minutes before the Mistral fallback even starts.
+_CHAIN_DEADLINE_SECONDS = 20
 
 # Shared client for connection pooling across calls.
 _shared_client: httpx.AsyncClient | None = None
@@ -148,12 +157,12 @@ async def call_llm(prompt: str) -> str:
         The model's text response.
 
     Raises:
-        RuntimeError: If OPENROUTER_API_KEY is not set, every model in the
+        LLMUnavailableError: If OPENROUTER_API_KEY is not set, every model in the
             chain fails, and Mistral fallback also fails (or MISTRAL_KEY is
             unset).
     """
     try:
-        return await _call_openrouter(prompt)
+        return await asyncio.wait_for(_call_openrouter(prompt), timeout=_CHAIN_DEADLINE_SECONDS)
     except Exception as exc:
         logger.warning("legacy_client: OpenRouter chain exhausted — falling back to Mistral: %s", exc)
 
@@ -163,7 +172,7 @@ async def call_llm(prompt: str) -> str:
         return result
     except Exception as mistral_exc:
         logger.error("legacy_client: Mistral fallback failed: %s", mistral_exc)
-        raise RuntimeError(
+        raise LLMUnavailableError(
             f"OpenRouter chain and Mistral fallback both failed: {mistral_exc}"
         ) from mistral_exc
 
