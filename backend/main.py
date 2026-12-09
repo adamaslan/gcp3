@@ -1367,6 +1367,31 @@ async def audit_etf_history_endpoint(
 # CONSOLIDATED ENDPOINTS (API Consolidation — 17 → 8)
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _latest_feed_health() -> dict | None:
+    """Newest tracker-feed run summary (feed_health collection), None when unreadable.
+
+    Additive observability: lets callers show "feed red since <date>" without
+    workflow-log access. A read failure must never break the endpoint.
+    """
+    try:
+        from firestore import db as get_db
+
+        snaps = (
+            get_db()
+            .collection("feed_health")
+            .order_by("__name__", direction="DESCENDING")
+            .limit(1)
+            .stream()
+        )
+        for snap in snaps:
+            doc = snap.to_dict() or {}
+            doc["date"] = snap.id
+            return doc
+    except Exception as exc:
+        logger.warning("feed_health read failed (endpoint unaffected): %s", exc)
+    return None
+
+
 # ── /industry-intel: replaces /industry-tracker + /industry-quotes ────────────
 @app.get("/industry-intel")
 async def industry_intel(
@@ -1376,13 +1401,17 @@ async def industry_intel(
     """Today's industry-level market intelligence.
 
     Merges live quotes, sector heatmap, and leaders/laggards into one payload.
-    Replaces /industry-tracker and /industry-quotes.
+    Replaces /industry-tracker and /industry-quotes. Adds `served_from_cache`,
+    `stale`/`served_from` markers on degraded builds, and the newest
+    tracker-feed run summary under `feed`.
     """
     logger.info("GET /industry-intel view=%s from %s", view, request.client)
     try:
         data = await get_industry_data()
         if view == "compact":
             data = _compact_quotes(data)
+        else:
+            data = {**data, "feed": _latest_feed_health()}
         logger.info("GET /industry-intel success")
         return data
     except Exception as exc:
