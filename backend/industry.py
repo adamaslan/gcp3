@@ -1,9 +1,10 @@
 """Industry Tracker: ETF performance across industries.
 
-Data resolution chain per ETF:
-  1. Finnhub — real-time intraday quote (primary)
-  2. yfinance — free fallback when Finnhub fails (no quota)
-  3. Alpha Vantage ANALYTICS_FIXED_WINDOW — batched (5 symbols/call),
+Data resolution chain per ETF (implemented in data_client.get_quotes):
+  1. Alpaca — batched snapshots, every tracked ETF in one request (primary)
+  2. Finnhub — paced fallback for symbols Alpaca could not price
+  3. yfinance — last resort on local runs only (Yahoo blocks datacenter IPs)
+  4. Alpha Vantage ANALYTICS_FIXED_WINDOW — batched (5 symbols/call),
      enriches valid quotes with multi-period returns (1m, 3m, 1y)
      when AV quota allows; pure bonus data, never blocks quotes
 
@@ -26,14 +27,13 @@ def _now_est_iso() -> str:
     """Return current time as an EST ISO string, e.g. '2026-04-25T09:32:00-05:00'."""
     return datetime.now(_EST).isoformat()
 
-import httpx
 import pandas as pd
 
 from data_client import (
     av_analytics_batch,
     av_remaining_calls,
     get_cache,
-    get_quote,
+    get_quotes,
     set_cache,
 )
 from data_client import get_finnhub_metrics
@@ -44,12 +44,18 @@ logger = logging.getLogger(__name__)
 _FIRESTORE_BATCH_MAX_OPS = 450  # stay under Firestore's 500-op batch limit
 _QUOTE_CACHE_TTL_SECONDS = 60  # re-fetch Finnhub at most once per minute
 
+# A build with at least this share of live quotes replaces the page cache and
+# becomes the new last-good build. Below it, the last good build is served
+# marked stale instead of publishing a degraded page (see incident history:
+# vendor outages otherwise overwrite a complete cache with error rows).
+_GOOD_QUOTE_RATIO = 0.9
+_LATEST_GOOD_KEY = "industry_data:latest_good"
+
 # Lazy-initialized semaphores: module-level asyncio.Semaphore() binds to
 # whatever event loop is running at import time, which may not be the loop
 # that actually services requests (FastAPI creates its own loop on startup).
 _INDUSTRY_LOCK: asyncio.Semaphore | None = None
 _QUOTES_LOCK: asyncio.Semaphore | None = None
-_ETF_FETCH_SEMAPHORE: asyncio.Semaphore | None = None
 
 
 def _industry_lock() -> asyncio.Semaphore:
@@ -64,13 +70,6 @@ def _quotes_lock() -> asyncio.Semaphore:
     if _QUOTES_LOCK is None:
         _QUOTES_LOCK = asyncio.Semaphore(1)
     return _QUOTES_LOCK
-
-
-def _etf_fetch_semaphore() -> asyncio.Semaphore:
-    global _ETF_FETCH_SEMAPHORE
-    if _ETF_FETCH_SEMAPHORE is None:
-        _ETF_FETCH_SEMAPHORE = asyncio.Semaphore(8)
-    return _ETF_FETCH_SEMAPHORE
 
 # Industries → ETF, organized by sector group
 INDUSTRIES: dict[str, dict[str, str]] = {
@@ -167,29 +166,47 @@ def _data_status(industries: dict[str, dict]) -> dict:
     """
     total = len(industries)
     failed = sorted(k for k, v in industries.items() if "error" in v)
+    sources: dict[str, int] = {}
+    for v in industries.values():
+        if "error" not in v:
+            src = v.get("source") or "unknown"
+            sources[src] = sources.get(src, 0) + 1
     return {
         "expected": total,
         "available": total - len(failed),
         "failed": len(failed),
         "partial": bool(failed),
         "failed_industries": failed,
+        "sources": sources,
     }
 
 
-async def _fetch_quote_with_fallback(client: httpx.AsyncClient, etf: str) -> dict:
-    """Fetch quote via the Finnhub → yfinance fallback chain.
+async def _batched_industry_quotes() -> dict[str, dict]:
+    """One batched quote fetch for every tracked ETF.
 
-    Delegates the whole chain to data_client.get_quote, which already does
-    Finnhub (guarded against c=0 / None) → yfinance and reuses the shared
-    client. This must not re-implement either source: a local Finnhub parse
-    previously raised NoneType.__round__ TypeErrors, and calling _finnhub_quote
-    here before get_quote queried Finnhub twice on every failure
-    (incident-2026-05-21).
+    data_client.get_quotes runs the whole vendor chain (Alpaca batch → paced
+    Finnhub gaps → local-only yfinance), so the happy path is a single request
+    for all ~54 ETFs instead of a 54-way per-symbol fan-out with 54 chances to
+    fail. ETFs no vendor could price are absent; callers map them to error rows.
     """
+    etfs = sorted({etf for _, etf in _FLAT.values()})
     try:
-        return await get_quote(etf, client=client)
+        return await get_quotes(etfs)
     except Exception as exc:
-        raise RuntimeError(f"All sources failed for {etf}: {exc}") from exc
+        logger.error("industry: batched quote fetch failed for all ETFs: %s", exc)
+        return {}
+
+
+def _industry_rows(quotes: dict[str, dict]) -> dict[str, dict]:
+    """Map batched per-ETF quotes onto the per-industry row shape."""
+    return {
+        industry: (
+            {"sector": sector, "etf": etf, **quotes[etf]}
+            if etf in quotes
+            else {"sector": sector, "etf": etf, "error": "no quote from any source"}
+        )
+        for industry, (sector, etf) in _FLAT.items()
+    }
 
 
 async def get_industry_quotes() -> dict:
@@ -208,27 +225,7 @@ async def get_industry_quotes() -> dict:
         if cached := get_cache(cache_key):
             return cached
 
-        async def fetch_one(industry: str, sector: str, etf: str):
-            # Sleep before acquiring so waiting coroutines stagger their entry
-            # times; sleeping inside the semaphore holds the slot while idle
-            # and prevents other coroutines from starting (defeating the point).
-            await asyncio.sleep(0.5)
-            async with _etf_fetch_semaphore():
-                try:
-                    quote = await _fetch_quote_with_fallback(client, etf)
-                    return industry, {"sector": sector, "etf": etf, **quote}
-                except Exception as exc:
-                    logger.error("industry_quotes: all sources failed for %s (%s): %s", industry, etf, exc)
-                    return industry, {"sector": sector, "etf": etf, "error": str(exc)}
-
-        async with httpx.AsyncClient(timeout=15) as client:
-            tasks = [
-                fetch_one(industry, sector, etf)
-                for industry, (sector, etf) in _FLAT.items()
-            ]
-            pairs = await asyncio.gather(*tasks)
-
-        industries = dict(pairs)
+        industries = _industry_rows(await _batched_industry_quotes())
         ranked = sorted(
             [{"industry": k, **v} for k, v in industries.items() if "change_pct" in v],
             key=lambda x: x["change_pct"],
@@ -277,40 +274,22 @@ async def get_industry_data(enrich_av: bool = False, force: bool = False) -> dic
     cache_key = f"industry_data:{date.today()}"
     if not force and (cached := get_cache(cache_key)):
         logger.info("industry_data: cache_hit key=%s", cache_key)
-        return cached
+        return {**cached, "served_from_cache": True}
 
     async with _industry_lock():
         # Re-check cache after acquiring lock (another coroutine may have built it)
         if not force and (cached := get_cache(cache_key)):
             logger.info("industry_data: cache_hit key=%s (post-lock)", cache_key)
-            return cached
+            return {**cached, "served_from_cache": True}
 
         logger.info("industry_data: cache_miss key=%s — fetching %d ETFs", cache_key, len(_FLAT))
         all_etfs = list({etf for _, etf in _FLAT.values()})
         t_quotes_start = time.monotonic()
 
-        # Step 1: fetch all quotes (Finnhub → yfinance per symbol)
-        async def fetch_one(industry: str, sector: str, etf: str):
-            # Sleep before acquiring so waiting coroutines stagger their entry
-            # times; sleeping inside the semaphore holds the slot while idle
-            # and prevents other coroutines from starting (defeating the point).
-            await asyncio.sleep(0.5)
-            async with _etf_fetch_semaphore():
-                try:
-                    quote = await _fetch_quote_with_fallback(client, etf)
-                    return industry, {"sector": sector, "etf": etf, **quote}
-                except Exception as exc:
-                    logger.error("industry: all_sources_failed industry=%s etf=%s error=%s", industry, etf, exc)
-                    return industry, {"sector": sector, "etf": etf, "error": str(exc)}
-
-        async with httpx.AsyncClient(timeout=15) as client:
-            tasks = [
-                fetch_one(industry, sector, etf)
-                for industry, (sector, etf) in _FLAT.items()
-            ]
-            pairs = await asyncio.gather(*tasks)
-
-        industries = dict(pairs)
+        # Step 1: one batched quote fetch (Alpaca batch → paced Finnhub gaps →
+        # local-only yfinance); a vendor outage marks rows instead of fanning
+        # out 54 per-symbol chains that can each fail.
+        industries = _industry_rows(await _batched_industry_quotes())
         failed_count = sum(1 for v in industries.values() if "error" in v)
         ok_count = len(industries) - failed_count
         t_quotes_ms = round((time.monotonic() - t_quotes_start) * 1000)
@@ -391,6 +370,8 @@ async def get_industry_data(enrich_av: bool = False, force: bool = False) -> dic
         result = {
             "date": str(date.today()),
             "quotes_as_of": _now_est_iso(),
+            "built_at": datetime.now(timezone.utc).isoformat(),
+            "served_from_cache": False,
             "total": len(industries),
             "data_status": _data_status(industries),
             "industries": industries,
@@ -400,9 +381,40 @@ async def get_industry_data(enrich_av: bool = False, force: bool = False) -> dic
             "laggards": ranked[-5:],
         }
 
-        if ranked:
+        status = result["data_status"]
+        good = status["expected"] > 0 and status["available"] / status["expected"] >= _GOOD_QUOTE_RATIO
+        if ranked and good:
             set_cache(cache_key, result, ttl_hours=24)
-            logger.info("industry_data: cache_written key=%s industries=%d", cache_key, len(industries))
+            set_cache(_LATEST_GOOD_KEY, result, ttl_hours=72)
+            logger.info("industry_data: cache_written key=%s industries=%d (last-good updated)", cache_key, len(industries))
+        elif ranked:
+            # Partial build: never overwrite a complete page with error rows.
+            # Serve the last good build marked stale when one exists, so a
+            # vendor outage shows slightly old data instead of a broken page.
+            logger.error(
+                "industry_data: partial build %d/%d — last-good fallback",
+                status["available"], status["expected"],
+            )
+            last_good = get_cache(_LATEST_GOOD_KEY)
+            if last_good:
+                degraded = {
+                    **last_good,
+                    "stale": True,
+                    "served_from": "last_good",
+                    "data_status": {
+                        **(last_good.get("data_status") or {}),
+                        "degraded": True,
+                        "attempted_at": result["built_at"],
+                        "current_attempt": status,
+                    },
+                }
+                set_cache(cache_key, degraded, ttl_hours=24)
+                logger.info("industry_data: serving last-good build as stale for key=%s", cache_key)
+                return degraded
+            degraded = {**result, "stale": True, "data_status": {**status, "degraded": True}}
+            set_cache(cache_key, degraded, ttl_hours=24)
+            logger.error("industry_data: no last-good build available; caching partial build marked stale")
+            return degraded
         else:
             logger.error("industry_data: no_valid_quotes — skipping cache write key=%s", cache_key)
         return result
