@@ -446,18 +446,20 @@ def _attach_stored_returns(industries: dict) -> None:
         logger.warning("industry: could not pre-load industry_cache for fallback: %s", exc)
 
     # Deduplicate ETFs (multiple industries may share one ETF)
-    etf_returns: dict[str, dict | None] = {}
+    etf_detailed: dict[str, dict | None] = {}
     for data in industries.values():
         etf = data.get("etf")
-        if etf and etf not in etf_returns:
-            etf_returns[etf] = etf_store.compute_returns(etf)
+        if etf and etf not in etf_detailed:
+            etf_detailed[etf] = etf_store.compute_returns_detailed(etf)
 
     for industry, data in industries.items():
         etf = data.get("etf")
-        returns = etf_returns.get(etf) if etf else None
-        if returns:
+        detailed = etf_detailed.get(etf) if etf else None
+        if detailed and detailed.get("returns"):
+            returns = detailed["returns"]
             data["returns"] = {k: v for k, v in returns.items()
                                if not k.endswith("_high") and not k.endswith("_low")}
+            data["return_metadata"] = detailed.get("return_metadata") or {}
             data["52w_high"] = returns.get("52w_high")
             data["52w_low"] = returns.get("52w_low")
         elif industry in cached_docs:
@@ -465,6 +467,8 @@ def _attach_stored_returns(industries: dict) -> None:
             cached = cached_docs[industry]
             if cached.get("returns"):
                 data["returns"] = cached["returns"]
+            if cached.get("return_metadata"):
+                data["return_metadata"] = cached["return_metadata"]
             if cached.get("52w_high") is not None:
                 data["52w_high"] = cached["52w_high"]
             if cached.get("52w_low") is not None:
@@ -477,6 +481,7 @@ def _attach_stored_returns(industries: dict) -> None:
             "sector": data.get("sector"),
             "etf": etf,
             "returns": data.get("returns", {}),
+            "return_metadata": data.get("return_metadata", {}),
             "52w_high": data.get("52w_high"),
             "52w_low": data.get("52w_low"),
             "updated": now_str,

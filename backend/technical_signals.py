@@ -409,6 +409,7 @@ def _score_etf(row: dict, rank_1d: int, total: int) -> dict:
         "engine_version": ENGINE_VERSION,
         "industry": row.get("industry"),
         "returns": returns,
+        "return_metadata": row.get("return_metadata") or {},
         "52w_high": row.get("52w_high"),
         "52w_low": row.get("52w_low"),
         "updated": row.get("updated"),

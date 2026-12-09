@@ -109,6 +109,7 @@ async def get_industry_returns(force: bool = False) -> dict:
             "industry": i["industry"],
             "etf": i.get("etf"),
             "returns": i.get("returns", {}),
+            "return_metadata": i.get("return_metadata", {}),
             "52w_high": i.get("52w_high"),
             "52w_low": i.get("52w_low"),
             "updated": i.get("updated"),
