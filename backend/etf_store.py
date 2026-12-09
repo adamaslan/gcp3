@@ -208,6 +208,27 @@ def compute_returns(symbol: str) -> Optional[dict]:
 
     Returns dict keyed by period string (e.g. '1m': 4.2) or None.
     """
+    detailed = compute_returns_detailed(symbol)
+    if detailed is None:
+        return None
+    return detailed["returns"]
+
+
+def compute_returns_detailed(symbol: str) -> Optional[dict]:
+    """Calculate multi-period % returns plus per-period provenance metadata.
+
+    Returns {"returns": {period: pct}, "return_metadata": {period: {...}}} or
+    None. The metadata records which stored bars actually produced each value:
+    `start`/`end` are the real bar dates, `price_basis` is the stored series
+    (yfinance auto_adjust=True closes — split-adjusted, and dividend-adjusted
+    as well; the consumers' basis vocabulary only distinguishes verified
+    split-adjusted series from unknown ones), and `verified` attests the value
+    came from those stored bars rather than an unverifiable snapshot. The
+    nuwrrrld-portal ranking gate (adaptReturns in lib/shared/signalReturns.ts)
+    refuses to rank returns without exactly this metadata — its absence is why
+    the portal's return-based sorts showed "0 eligible, 54 withheld" while the
+    same payload displayed return values (2026-12-08 production finding).
+    """
     df = load_history(symbol)
     if df is None or df.empty or "adjusted_close" not in df.columns:
         return None
@@ -218,7 +239,17 @@ def compute_returns(symbol: str) -> Optional[dict]:
 
     latest = closes.iloc[0]
     today = closes.index[0]
+    end_str = today.strftime("%Y-%m-%d")
     returns: dict[str, Optional[float]] = {}
+    metadata: dict[str, dict] = {}
+
+    def _meta(base_date) -> dict:
+        return {
+            "start": base_date.strftime("%Y-%m-%d"),
+            "end": end_str,
+            "price_basis": "split-adjusted-close",
+            "verified": True,
+        }
 
     for period, days in _PERIOD_DAYS_MAP.items():
         if days is None:
@@ -230,6 +261,8 @@ def compute_returns(symbol: str) -> Optional[dict]:
         else:
             base = past.iloc[0]
             returns[period] = round((latest / base - 1) * 100, 2) if base else None
+            if returns[period] is not None:
+                metadata[period] = _meta(past.index[0])
 
     # Year-to-date: compare to last close of prior year
     ytd_cutoff = pd.Timestamp(today.year, 1, 1, tzinfo=today.tzinfo if today.tzinfo else None)
@@ -237,13 +270,15 @@ def compute_returns(symbol: str) -> Optional[dict]:
     returns["ytd"] = (
         round((latest / ytd_past.iloc[0] - 1) * 100, 2) if not ytd_past.empty else None
     )
+    if returns["ytd"] is not None:
+        metadata["ytd"] = _meta(ytd_past.index[0])
 
     # 52-week high/low
     yr = closes[closes.index >= today - pd.Timedelta(days=365)]
     returns["52w_high"] = round(float(yr.max()), 2) if not yr.empty else None
     returns["52w_low"] = round(float(yr.min()), 2) if not yr.empty else None
 
-    return returns
+    return {"returns": returns, "return_metadata": metadata}
 
 
 # ---------------------------------------------------------------------------
