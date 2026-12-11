@@ -3,17 +3,15 @@
 Predicts 10 buy and 10 sell candidates for 2-week to 1-month swing trades
 based on previous momentum and technical indicators.
 """
+from __future__ import annotations
+
 import asyncio
 import logging
 from datetime import date, datetime, timedelta
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
-import yfinance as yf
-import pandas as pd
-import numpy as np
-from ta.momentum import RSIIndicator, StochasticOscillator, ROCIndicator
-from ta.trend import MACD, SMAIndicator, EMAIndicator, ADXIndicator
-from ta.volatility import BollingerBands, AverageTrueRange
+if TYPE_CHECKING:
+    import pandas as pd
 
 logger = logging.getLogger(__name__)
 _YF_SEMAPHORE = asyncio.Semaphore(4)
@@ -29,8 +27,27 @@ SWING_WATCHLIST: list[str] = [
 ]
 
 
+def _load_indicator_dependencies():
+    """Load indicator classes lazily, also allowing request-level validation."""
+    from ta.momentum import RSIIndicator, StochasticOscillator, ROCIndicator
+    from ta.trend import MACD, ADXIndicator, EMAIndicator, SMAIndicator
+    from ta.volatility import BollingerBands, AverageTrueRange
+
+    return (
+        RSIIndicator, StochasticOscillator, ROCIndicator,
+        MACD, ADXIndicator, EMAIndicator, SMAIndicator,
+        BollingerBands, AverageTrueRange,
+    )
+
+
 def _calculate_indicators(df: pd.DataFrame) -> pd.DataFrame:
     """Calculate technical indicators for momentum analysis."""
+    (
+        RSIIndicator, StochasticOscillator, ROCIndicator,
+        MACD, ADXIndicator, EMAIndicator, SMAIndicator,
+        BollingerBands, AverageTrueRange,
+    ) = _load_indicator_dependencies()
+
     close = df["Close"]
     high = df["High"]
     low = df["Low"]
@@ -187,6 +204,13 @@ async def get_swing_predictions(
     Analyzes technical indicators to predict 10 buy and 10 sell candidates
     for 2-week to 1-month swing trades based on previous momentum.
     """
+    # Dependency failures affect the whole request, not an individual symbol.
+    # Keep them outside both the per-symbol handler and gather's result list
+    # so the route can return 503 instead of a successful empty analysis.
+    import pandas as pd
+    import yfinance as yf
+    _load_indicator_dependencies()
+
     symbols = [s.strip().upper() for s in universe.split(",")] if universe else list(SWING_WATCHLIST)
     symbols = [s for s in symbols if s]
     logger.info("calculating swing trade predictions for %d symbols", len(symbols))
