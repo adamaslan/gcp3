@@ -27,11 +27,26 @@ SWING_WATCHLIST: list[str] = [
 ]
 
 
-def _calculate_indicators(df: pd.DataFrame) -> pd.DataFrame:
-    """Calculate technical indicators for momentum analysis."""
+def _load_indicator_dependencies():
+    """Load indicator classes lazily, also allowing request-level validation."""
     from ta.momentum import RSIIndicator, StochasticOscillator, ROCIndicator
     from ta.trend import MACD, ADXIndicator, EMAIndicator, SMAIndicator
     from ta.volatility import BollingerBands, AverageTrueRange
+
+    return (
+        RSIIndicator, StochasticOscillator, ROCIndicator,
+        MACD, ADXIndicator, EMAIndicator, SMAIndicator,
+        BollingerBands, AverageTrueRange,
+    )
+
+
+def _calculate_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    """Calculate technical indicators for momentum analysis."""
+    (
+        RSIIndicator, StochasticOscillator, ROCIndicator,
+        MACD, ADXIndicator, EMAIndicator, SMAIndicator,
+        BollingerBands, AverageTrueRange,
+    ) = _load_indicator_dependencies()
 
     close = df["Close"]
     high = df["High"]
@@ -189,6 +204,13 @@ async def get_swing_predictions(
     Analyzes technical indicators to predict 10 buy and 10 sell candidates
     for 2-week to 1-month swing trades based on previous momentum.
     """
+    # Dependency failures affect the whole request, not an individual symbol.
+    # Keep them outside both the per-symbol handler and gather's result list
+    # so the route can return 503 instead of a successful empty analysis.
+    import pandas as pd
+    import yfinance as yf
+    _load_indicator_dependencies()
+
     symbols = [s.strip().upper() for s in universe.split(",")] if universe else list(SWING_WATCHLIST)
     symbols = [s for s in symbols if s]
     logger.info("calculating swing trade predictions for %d symbols", len(symbols))
@@ -206,9 +228,6 @@ async def get_swing_predictions(
 
     async def analyze_symbol(symbol: str) -> Optional[tuple]:
         """Fetch and analyze a single symbol."""
-        import pandas as pd
-        import yfinance as yf
-
         try:
             # Run synchronous yfinance in a thread pool
             loop = asyncio.get_running_loop()
