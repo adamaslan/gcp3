@@ -7,6 +7,7 @@ error rows), cache-serve markers, and the per-run feed_health record.
 import asyncio
 import os
 import sys
+import pytest
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
@@ -174,3 +175,38 @@ def test_run_records_health_on_quotes_only_failure():
         exit_code = _run(feed_tracker.run(check_only=False, quotes_only=True))
     assert exit_code == 1
     assert recorded == {"mode": "quotes-only", "code": 1}
+
+
+@pytest.mark.parametrize("quotes_only", [True, False])
+def test_last_good_fallback_records_failed_current_attempt(quotes_only):
+    last_good, _ = _build()
+    etfs = sorted({etf for _, etf in industry._FLAT.values()})
+    result, _ = _build(
+        quotes=_all_quotes(source="finnhub", missing=set(etfs[:len(etfs) // 2])),
+        cache={industry._LATEST_GOOD_KEY: last_good},
+    )
+    attempt = result["data_status"]["current_attempt"]
+    assert result["data_status"]["available"] == len(industry._FLAT)
+    assert result["industries"] == last_good["industries"]
+    db = MagicMock()
+    fresh = {"expected": "2026-12-08", "fresh": 54, "tracked": 54, "stale": []}
+    with patch("industry.get_industry_data", return_value=result), \
+            patch("industry.seed_etf_history", return_value={}), \
+            patch("industry.compute_returns", return_value={}), \
+            patch.object(feed_tracker, "measure_freshness", return_value=fresh), \
+            patch("firestore.db", return_value=db):
+        exit_code = _run(feed_tracker.run(check_only=False, quotes_only=quotes_only))
+    doc = db.collection.return_value.document.return_value.set.call_args.args[0]
+    assert exit_code == 1
+    assert doc["ok"] is False
+    assert doc["exit_code"] == 1
+    assert doc["quotes"] == {key: attempt[key] for key in (
+        "expected", "available", "sources", "failed_industries"
+    )}
+    assert doc["freshness"] == (None if quotes_only else fresh)
+    assert "current_attempt" not in last_good["data_status"]
+
+
+def test_empty_current_attempt_cannot_use_last_good_counts():
+    data = {"data_status": {"expected": 54, "available": 54, "current_attempt": {}}}
+    assert not feed_tracker.quotes_are_ok(data)
