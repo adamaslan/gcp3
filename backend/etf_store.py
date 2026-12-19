@@ -82,6 +82,37 @@ def store_history(symbol: str, df: pd.DataFrame, source: str = "yfinance") -> in
     return len(records)
 
 
+def _median_ratio(pairs: list[tuple[float, float]]) -> float:
+    """Median of incoming/stored price ratios for rows that both have a valid price."""
+    ratios = sorted(
+        new / old for old, new in pairs
+        if isinstance(old, (int, float)) and isinstance(new, (int, float)) and old > 0 and new > 0
+    )
+    if not ratios:
+        return float("nan")
+    mid = len(ratios) // 2
+    return ratios[mid] if len(ratios) % 2 else (ratios[mid - 1] + ratios[mid]) / 2
+
+
+def overlap_is_inconsistent(
+    pairs: list[tuple[float, float]],
+    min_rows: int = 5,
+    low: float = 0.9,
+    high: float = 1.1,
+) -> bool:
+    """True when re-sent rows disagree with stored prices by more than the tolerance.
+
+    Dividend-sized differences between vendors stay well inside 0.9-1.1. A
+    3-for-1 split puts the median near 0.33 or 3.0, so it is caught here.
+    Too few overlapping rows is not evidence either way, so it returns False.
+    """
+    valid = [p for p in pairs if isinstance(p[0], (int, float)) and isinstance(p[1], (int, float))]
+    if len(valid) < min_rows:
+        return False
+    median = _median_ratio(valid)
+    return not (low <= median <= high)
+
+
 def append_daily(symbol: str, df: pd.DataFrame, source: str = "finnhub") -> int:
     """Append only rows newer than the last stored date.
 
@@ -106,30 +137,48 @@ def append_daily(symbol: str, df: pd.DataFrame, source: str = "finnhub") -> int:
     # where two upstream sources emitted the same date with different prices
     # (ArrayUnion only dedupes on exact dict equality, so those would both
     # have persisted and corrupted downstream return computations).
-    candidate_records = [r for r in _to_records(df) if r["date"] > meta["last_date"]]
+    all_records = _to_records(df)
+    candidate_records = [r for r in all_records if r["date"] > meta["last_date"]]
     if not candidate_records:
         return 0
 
-    existing_dates: set[str] = set()
+    existing_prices: dict[str, float] = {}
     doc = _db().collection(_COLLECTION).document(symbol)
     if meta.get("storage_mode") == "chunked":
-        # Only fetch the year chunks that overlap with the incoming candidates,
-        # not the entire price history. For long-history ETFs this is the
-        # difference between reading one ~365-row doc vs reading ~20 of them.
-        incoming_years = {r["date"][:4] for r in candidate_records}
+        # Only fetch the year chunks that the incoming rows touch, not the
+        # entire price history. The overlap check below needs the years of
+        # every incoming row, because a delta fetch re-sends recent stored dates.
+        incoming_years = {r["date"][:4] for r in all_records}
         for year in incoming_years:
             yr_snap = doc.collection("years").document(year).get()
             if yr_snap.exists:
                 for r in yr_snap.to_dict().get("prices", []):
                     if r.get("date"):
-                        existing_dates.add(r["date"])
+                        existing_prices[r["date"]] = r.get("adjusted_close")
     else:
         snap = doc.get()
         if snap.exists:
             for r in snap.to_dict().get("prices", []):
                 if r.get("date"):
-                    existing_dates.add(r["date"])
+                    existing_prices[r["date"]] = r.get("adjusted_close")
 
+    # Refuse the whole batch if the rows it re-sends for dates already stored
+    # disagree with what is stored. A split (3-for-1) or a bad vendor feed
+    # shows up here as a large ratio, and appending would mix two price bases.
+    overlap = [
+        (existing_prices[r["date"]], r["adjusted_close"])
+        for r in all_records
+        if r["date"] in existing_prices
+    ]
+    if overlap_is_inconsistent(overlap):
+        logger.error(
+            "append_daily: %s refused, %d overlapping rows disagree with stored prices "
+            "(median ratio %.3f). Possible split or bad feed; no rows written.",
+            symbol, len(overlap), _median_ratio(overlap),
+        )
+        return 0
+
+    existing_dates = set(existing_prices)
     new_records = [r for r in candidate_records if r["date"] not in existing_dates]
     if not new_records:
         return 0
