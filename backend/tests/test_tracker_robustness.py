@@ -174,3 +174,44 @@ def test_run_records_health_on_quotes_only_failure():
         exit_code = _run(feed_tracker.run(check_only=False, quotes_only=True))
     assert exit_code == 1
     assert recorded == {"mode": "quotes-only", "code": 1}
+
+
+def _last_good():
+    total = len(industry._FLAT)
+    return {
+        "date": "2026-12-05",
+        "data_status": {"expected": total, "available": total, "failed": 0, "partial": False,
+                        "failed_industries": [], "sources": {"alpaca": total}},
+        "industries": {"x": {"etf": "AAA"}},
+        "rankings": [{"industry": "x"}],
+    }
+
+
+def test_total_outage_serves_last_good():
+    result, written = _build(quotes={}, cache={industry._LATEST_GOOD_KEY: _last_good()})
+    assert result["served_from"] == "last_good"
+    assert result["data_status"]["current_attempt"]["available"] == 0
+    assert industry._LATEST_GOOD_KEY not in written
+
+
+def test_total_outage_without_last_good_is_not_cached():
+    result, written = _build(quotes={})
+    assert result["stale"] is True
+    assert written == {}
+
+
+def test_feed_run_fails_when_last_good_masks_an_outage():
+    served, _ = _build(quotes={}, cache={industry._LATEST_GOOD_KEY: _last_good()})
+    # A partial outage served from last-good looks healthy at the top level.
+    total = len(industry._FLAT)
+    served["data_status"]["current_attempt"] = {
+        "expected": total, "available": total // 2, "failed": total - total // 2,
+        "failed_industries": ["x"], "sources": {"alpaca": total // 2},
+    }
+    with patch("industry.get_industry_data", return_value=served), \
+            patch("firestore.db") as db:
+        exit_code = _run(feed_tracker.run(check_only=False, quotes_only=True))
+    doc = db.return_value.collection.return_value.document.return_value.set.call_args[0][0]
+    assert exit_code == 1
+    assert doc["ok"] is False
+    assert doc["quotes"]["available"] == total // 2
