@@ -108,8 +108,9 @@ def main() -> None:
                             "legacy ETF history has an unverified adjustment basis; "
                             "use local yfinance or an approved full-history migration"
                         )
-                    delta = df.loc[df.index.strftime("%Y-%m-%d") > meta_before["last_date"]]
-                    stored = etf_store.append_daily(etf, delta, source="alpaca_all_delta")
+                    # The whole frame: append_daily keeps only new dates and
+                    # uses the overlap to detect a changed adjustment basis.
+                    stored = etf_store.append_daily(etf, df, source="alpaca_all_delta")
                 source_used = "alpaca"
                 logger.info("✓ %s via Alpaca — %d rows", etf, stored)
             except Exception as exc:  # Firestore write errors vary; keep seeding the rest
