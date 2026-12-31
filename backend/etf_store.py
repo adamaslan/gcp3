@@ -21,6 +21,15 @@ logger = logging.getLogger(__name__)
 _COLLECTION = "etf_history"
 _MAX_EMBEDDED_RECORDS = 2000  # switch to yearly sub-docs above this row count
 _FIRESTORE_BATCH_MAX_OPS = 450  # stay under Firestore's 500-op batch limit
+_BASIS_LOW, _BASIS_HIGH = 0.9, 1.1  # dividend restatements stay well inside this
+_BASIS_CHECK_ROWS = 5  # newest overlapping dates compared before an append
+_BASIS_MIN_ROWS = 3  # fewer than this cannot tell a split from one bad tick
+
+
+class BasisMismatch(ValueError):
+    """Incoming bars are on a different price basis (e.g. a split) than stored ones."""
+
+
 _PERIOD_DAYS_MAP = {
     "1d":  1,  "3d":  3,
     "1w":  7,  "2w": 14,  "3w": 21,
@@ -64,7 +73,6 @@ def store_history(symbol: str, df: pd.DataFrame, source: str = "yfinance") -> in
     if len(records) <= _MAX_EMBEDDED_RECORDS:
         doc.set({**meta, "storage_mode": "embedded", "prices": records})
     else:
-        doc.set({**meta, "storage_mode": "chunked"})
         batch = _db().batch()
         ops = 0
         for year, recs in _by_year(records).items():
@@ -77,6 +85,9 @@ def store_history(symbol: str, df: pd.DataFrame, source: str = "yfinance") -> in
                 ops = 0
         if ops:
             batch.commit()
+        # Metadata goes last: it is what marks the seed complete. If a chunk
+        # commit fails, the next run sees no history and seeds again.
+        doc.set({**meta, "storage_mode": "chunked"})
 
     logger.info("Stored %d days for %s (%s–%s)", len(records), symbol, meta["first_date"], meta["last_date"])
     return len(records)
@@ -106,31 +117,37 @@ def append_daily(symbol: str, df: pd.DataFrame, source: str = "finnhub") -> int:
     # where two upstream sources emitted the same date with different prices
     # (ArrayUnion only dedupes on exact dict equality, so those would both
     # have persisted and corrupted downstream return computations).
-    candidate_records = [r for r in _to_records(df) if r["date"] > meta["last_date"]]
+    all_records = _to_records(df)
+    candidate_records = [r for r in all_records if r["date"] > meta["last_date"]]
     if not candidate_records:
         return 0
 
-    existing_dates: set[str] = set()
+    existing: dict[str, float] = {}
     doc = _db().collection(_COLLECTION).document(symbol)
     if meta.get("storage_mode") == "chunked":
         # Only fetch the year chunks that overlap with the incoming candidates,
         # not the entire price history. For long-history ETFs this is the
         # difference between reading one ~365-row doc vs reading ~20 of them.
-        incoming_years = {r["date"][:4] for r in candidate_records}
+        # Include last_date's year and the one before so the basis check has
+        # stored rows even in early January.
+        last_year = int(meta["last_date"][:4])
+        incoming_years = {r["date"][:4] for r in candidate_records} | {str(last_year - 1), str(last_year)}
         for year in incoming_years:
             yr_snap = doc.collection("years").document(year).get()
             if yr_snap.exists:
                 for r in yr_snap.to_dict().get("prices", []):
                     if r.get("date"):
-                        existing_dates.add(r["date"])
+                        existing[r["date"]] = r.get("adjusted_close")
     else:
         snap = doc.get()
         if snap.exists:
             for r in snap.to_dict().get("prices", []):
                 if r.get("date"):
-                    existing_dates.add(r["date"])
+                    existing[r["date"]] = r.get("adjusted_close")
 
-    new_records = [r for r in candidate_records if r["date"] not in existing_dates]
+    _check_same_basis(symbol, existing, all_records)
+
+    new_records = [r for r in candidate_records if r["date"] not in existing]
     if not new_records:
         return 0
 
@@ -157,6 +174,29 @@ def append_daily(symbol: str, df: pd.DataFrame, source: str = "finnhub") -> int:
 
     logger.info("Appended %d new days for %s", len(new_records), symbol)
     return len(new_records)
+
+
+def _check_same_basis(symbol: str, existing: dict, incoming: list[dict]) -> None:
+    """Refuse an append that would put a price step into the stored series.
+
+    Compares the newest stored dates that the incoming bars re-send. A split
+    restates them by 2x, 3x and so on. Only the newest ones matter: an older
+    break already in the series is not made worse by appending.
+    """
+    newest = sorted(
+        (r for r in incoming
+         if (existing.get(r["date"]) or 0) > 0 and r["adjusted_close"] > 0),
+        key=lambda r: r["date"],
+    )[-_BASIS_CHECK_ROWS:]
+    ratios = sorted(r["adjusted_close"] / existing[r["date"]] for r in newest)
+    if len(ratios) < _BASIS_MIN_ROWS:
+        return
+    median = ratios[len(ratios) // 2]
+    if not _BASIS_LOW <= median <= _BASIS_HIGH:
+        raise BasisMismatch(
+            f"{symbol}: incoming/stored price ratio {median:.3f} on the newest stored dates; "
+            "possible split. Nothing written; the history needs a full rebuild."
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -55,9 +55,9 @@ def test_legacy_history_fails_closed_on_datacenter():
     yf.assert_not_called()
 
 
-def test_all_adjusted_delta_passes_every_new_row_not_just_last_90():
+def test_all_adjusted_delta_passes_the_whole_frame_for_the_basis_check():
     store, yf = run_seed({"source": "alpaca_all_seed", "last_date": "2025-01-01"})
-    assert len(store.append_daily.call_args.args[1]) == 119
+    assert len(store.append_daily.call_args.args[1]) == 120
     assert store.append_daily.call_args.kwargs["source"] == "alpaca_all_delta"
     yf.assert_not_called()
 
