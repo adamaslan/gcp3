@@ -89,9 +89,19 @@ def measure_freshness(expected: date) -> dict:
     }
 
 
+def current_quote_status(industry_data: dict) -> dict:
+    """data_status of the build just attempted.
+
+    A degraded build serves the last good page, whose own data_status is the old
+    healthy one; the attempt that just failed is under current_attempt.
+    """
+    status = industry_data.get("data_status") or {}
+    return status.get("current_attempt") or status
+
+
 def quotes_are_ok(industry_data: dict) -> bool:
     """True when the rebuilt /industry-intel payload has enough live quotes."""
-    status = industry_data.get("data_status") or {}
+    status = current_quote_status(industry_data)
     expected = status.get("expected") or 0
     return expected > 0 and (status.get("available") or 0) / expected >= MIN_QUOTE_RATIO
 
@@ -111,7 +121,7 @@ def record_feed_health(mode: str, industry_data: dict | None, freshness: dict | 
     try:
         from firestore import db as get_db
 
-        status = (industry_data or {}).get("data_status") or {}
+        status = current_quote_status(industry_data or {})
         now = datetime.now(timezone.utc)
         doc = {
             "ran_at": now.isoformat(),
@@ -150,7 +160,7 @@ async def run(check_only: bool, quotes_only: bool = False) -> int:
             computed = await compute_returns()
             logger.info("compute_returns: %s", computed)
         industry_data = await get_industry_data(force=True)
-        status = industry_data.get("data_status") or {}
+        status = current_quote_status(industry_data)
         quotes_ok = quotes_are_ok(industry_data)
         logger.info(
             "industry_data rebuilt: date=%s quotes %s/%s, failed=%s",

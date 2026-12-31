@@ -387,8 +387,8 @@ async def get_industry_data(enrich_av: bool = False, force: bool = False) -> dic
             set_cache(cache_key, result, ttl_hours=24)
             set_cache(_LATEST_GOOD_KEY, result, ttl_hours=72)
             logger.info("industry_data: cache_written key=%s industries=%d (last-good updated)", cache_key, len(industries))
-        elif ranked:
-            # Partial build: never overwrite a complete page with error rows.
+        else:
+            # Partial or empty build: never overwrite a complete page with error rows.
             # Serve the last good build marked stale when one exists, so a
             # vendor outage shows slightly old data instead of a broken page.
             logger.error(
@@ -408,15 +408,17 @@ async def get_industry_data(enrich_av: bool = False, force: bool = False) -> dic
                         "current_attempt": status,
                     },
                 }
-                set_cache(cache_key, degraded, ttl_hours=24)
+                # A total outage is retried within the hour, not pinned all day.
+                set_cache(cache_key, degraded, ttl_hours=24 if ranked else 1)
                 logger.info("industry_data: serving last-good build as stale for key=%s", cache_key)
                 return degraded
             degraded = {**result, "stale": True, "data_status": {**status, "degraded": True}}
-            set_cache(cache_key, degraded, ttl_hours=24)
-            logger.error("industry_data: no last-good build available; caching partial build marked stale")
+            if ranked:
+                set_cache(cache_key, degraded, ttl_hours=24)
+                logger.error("industry_data: no last-good build available; caching partial build marked stale")
+            else:
+                logger.error("industry_data: no_valid_quotes and no last-good — skipping cache write key=%s", cache_key)
             return degraded
-        else:
-            logger.error("industry_data: no_valid_quotes — skipping cache write key=%s", cache_key)
         return result
 
 
