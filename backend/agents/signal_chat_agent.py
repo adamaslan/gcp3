@@ -31,7 +31,7 @@ class SignalChatAgent:
             model is asked, so the answer can never be invented from nothing.
         """
         data = await _explain_signal(ticker)
-        if data.get("error"):
+        if "error" in data:  # str(exc) can be empty, so test for the key
             logger.warning("signal_chat_no_data ticker=%s error=%s", ticker, data["error"])
             return (
                 "I wasn't able to look up that signal's real data just now. "
