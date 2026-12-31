@@ -89,9 +89,19 @@ def measure_freshness(expected: date) -> dict:
     }
 
 
+def current_quote_status(industry_data: dict) -> dict:
+    """data_status of the build just attempted.
+
+    A degraded build serves the last good page, whose own data_status is the old
+    healthy one; the attempt that just failed is under current_attempt.
+    """
+    status = industry_data.get("data_status") or {}
+    return status.get("current_attempt") or status
+
+
 def quotes_are_ok(industry_data: dict) -> bool:
     """True when the rebuilt /industry-intel payload has enough live quotes."""
-    status = industry_data.get("data_status") or {}
+    status = current_quote_status(industry_data)
     expected = status.get("expected") or 0
     return expected > 0 and (status.get("available") or 0) / expected >= MIN_QUOTE_RATIO
 
@@ -100,11 +110,49 @@ def freshness_is_ok(report: dict) -> bool:
     return report["tracked"] > 0 and report["fresh"] / report["tracked"] >= MIN_FRESH_RATIO
 
 
+def record_feed_health(mode: str, industry_data: dict | None, freshness: dict | None,
+                       exit_code: int) -> None:
+    """Write this run's outcome to feed_health/{date}; never changes the exit code.
+
+    Every non-check-only run records itself, including failures, so the
+    /industry-intel response and the dashboard can show "the feed has been red
+    since <date>" without anyone reading workflow logs.
+    """
+    try:
+        from firestore import db as get_db
+
+        status = current_quote_status(industry_data or {})
+        now = datetime.now(timezone.utc)
+        doc = {
+            "ran_at": now.isoformat(),
+            "mode": mode,
+            "ok": exit_code == 0,
+            "exit_code": exit_code,
+            "quotes": {
+                "expected": status.get("expected"),
+                "available": status.get("available"),
+                "sources": status.get("sources") or {},
+                "failed_industries": status.get("failed_industries") or [],
+            },
+            "freshness": freshness,
+        }
+        get_db().collection("feed_health").document(now.date().isoformat()).set(doc)
+        logger.info(
+            "feed_health recorded: ok=%s quotes=%s/%s sources=%s",
+            doc["ok"], doc["quotes"]["available"], doc["quotes"]["expected"],
+            doc["quotes"]["sources"],
+        )
+    except Exception as exc:
+        logger.warning("feed_health write failed (run result unchanged): %s", exc)
+
+
 async def run(check_only: bool, quotes_only: bool = False) -> int:
     """Seed, recompute, rebuild the page cache, then verify. Returns the exit code."""
     from industry import compute_returns, get_industry_data, seed_etf_history
 
     quotes_ok = True
+    industry_data: dict | None = None
+    report: dict | None = None
     if not check_only:
         if not quotes_only:
             seeded = await seed_etf_history()
@@ -112,7 +160,7 @@ async def run(check_only: bool, quotes_only: bool = False) -> int:
             computed = await compute_returns()
             logger.info("compute_returns: %s", computed)
         industry_data = await get_industry_data(force=True)
-        status = industry_data.get("data_status") or {}
+        status = current_quote_status(industry_data)
         quotes_ok = quotes_are_ok(industry_data)
         logger.info(
             "industry_data rebuilt: date=%s quotes %s/%s, failed=%s",
@@ -121,21 +169,22 @@ async def run(check_only: bool, quotes_only: bool = False) -> int:
         )
         if not quotes_ok:
             logger.error("too few live quotes for /industry-intel: %s", status)
-    if quotes_only:
-        return 0 if quotes_ok else 1
-
-    report = measure_freshness(expected_last_date(datetime.now(timezone.utc)))
-    logger.info(
-        "freshness: %d/%d tracked ETFs at >= %s; stale=%s",
-        report["fresh"], report["tracked"], report["expected"], report["stale"],
-    )
-    if not freshness_is_ok(report):
-        logger.error(
-            "tracker is stale: %d/%d fresh, need >= %.0f%%",
-            report["fresh"], report["tracked"], MIN_FRESH_RATIO * 100,
+    if not quotes_only:
+        report = measure_freshness(expected_last_date(datetime.now(timezone.utc)))
+        logger.info(
+            "freshness: %d/%d tracked ETFs at >= %s; stale=%s",
+            report["fresh"], report["tracked"], report["expected"], report["stale"],
         )
-        return 1
-    return 0 if quotes_ok else 1
+        if not freshness_is_ok(report):
+            logger.error(
+                "tracker is stale: %d/%d fresh, need >= %.0f%%",
+                report["fresh"], report["tracked"], MIN_FRESH_RATIO * 100,
+            )
+
+    exit_code = 0 if (quotes_ok and (report is None or freshness_is_ok(report))) else 1
+    if not check_only:
+        record_feed_health("quotes-only" if quotes_only else "full", industry_data, report, exit_code)
+    return exit_code
 
 
 def main() -> None:

@@ -40,7 +40,7 @@ concurrency:
 jobs:
   feed:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -81,7 +81,14 @@ jobs:
           args=()
           [ "${IN_CHECK_ONLY}" = "true" ] && args+=("--check-only")
           [ "${IN_SCHEDULE}" = "0 17 * * 1-5" ] && args+=("--quotes-only")
-          python feed_tracker.py "${args[@]}"
+          # One automatic retry after 10 minutes absorbs transient vendor
+          # failures (429 bursts, 5xx) instead of opening a failure issue for
+          # a blip. A persistently broken vendor still fails both attempts.
+          if ! python feed_tracker.py "${args[@]}"; then
+            echo "::warning::first attempt failed; retrying once in 10 minutes"
+            sleep 600
+            python feed_tracker.py "${args[@]}"
+          fi
 
       - name: Remove credentials file
         if: always()
