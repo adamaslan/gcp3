@@ -40,10 +40,12 @@ _OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 # live-refreshed like the portal's FREE_MODEL_CHAIN (nuwrrrld-portal's
 # scripts/refresh-free-models.mjs) — see "Open question" below.
 _OPENROUTER_MODEL_CHAIN = (
+    # Checked 2026-12-31: the two Nemotron entries answered; the previous
+    # Nemotron and Liquid ids returned 404 and both Gemma ids were rate limited.
+    "nvidia/nemotron-3.5-lightning:free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
     "google/gemma-4-31b-it:free",
-    "nvidia/nemotron-3-super-120b-a12b:free",
     "google/gemma-4-26b-a4b-it:free",
-    "liquid/lfm-2.5-2.6b:free",
 )
 _MISTRAL_URL = "https://api.mistral.ai/v1/chat/completions"
 _MISTRAL_MODEL = "mistral-small-latest"
